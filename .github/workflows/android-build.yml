@@ -1,0 +1,165 @@
+name: Android Debug APK Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Test, Build & Verify Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Python backend and ML audit tests
+        shell: bash
+        run: |
+          if [ -d "tests" ] && ls tests/test_*.py >/dev/null 2>&1; then
+            python3 -m unittest discover -s tests -p "test_*.py" -v
+          else
+            echo "No Python test suite found under tests/; skipping."
+          fi
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK (API 37 & 36)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-37.0 build-tools;37.0.0 platforms;android-36"
+
+      - name: Set up Gradle & caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Ensure Gradle wrapper is executable
+        shell: bash
+        run: chmod +x ./gradlew
+
+      - name: Provision debug keystore for CI signing
+        shell: bash
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -f "debug.keystore" ]; then
+            echo "Existing debug.keystore found."
+          elif [ -n "${DEBUG_KEYSTORE_BASE64}" ]; then
+            echo "Decoding DEBUG_KEYSTORE_BASE64 secret into debug.keystore..."
+            printf '%s' "${DEBUG_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > debug.keystore
+          else
+            echo "Generating ephemeral Android debug keystore for CI signing..."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          test -s debug.keystore
+
+      - name: Verify Gradle configuration & run unit tests
+        shell: bash
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        shell: bash
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Verify Debug APK integrity and signature
+        id: verify_apk
+        shell: bash
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "${APK_PATH}" ]; then
+            echo "::error::Expected Debug APK not found at ${APK_PATH}"
+            exit 1
+          fi
+
+          APK_BYTES=$(wc -c < "${APK_PATH}" | tr -d '[:space:]')
+          if [ "${APK_BYTES}" -le 0 ]; then
+            echo "::error::Debug APK at ${APK_PATH} is empty (0 bytes)"
+            exit 1
+          fi
+
+          APK_HUMAN=$(du -h "${APK_PATH}" | cut -f1)
+          APK_SHA256=$(sha256sum "${APK_PATH}" | awk '{print $1}')
+
+          echo "Verifying APK archive integrity..."
+          unzip -tqq "${APK_PATH}"
+
+          echo "Checking required APK entries..."
+          APK_ENTRIES=$(unzip -Z1 "${APK_PATH}")
+          for entry in AndroidManifest.xml classes.dex resources.arsc; do
+            if ! printf '%s\n' "${APK_ENTRIES}" | grep -qx "${entry}"; then
+              echo "::error::Missing required APK entry: ${entry}"
+              exit 1
+            fi
+          done
+
+          APKSIGNER="${ANDROID_HOME}/build-tools/37.0.0/apksigner"
+          if [ -x "${APKSIGNER}" ]; then
+            echo "Verifying APK signature with apksigner..."
+            "${APKSIGNER}" verify --print-certs "${APK_PATH}"
+          else
+            echo "::warning::apksigner not found at ${APKSIGNER}; skipping signature verification."
+          fi
+
+          echo "apk_path=${APK_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "apk_bytes=${APK_BYTES}" >> "${GITHUB_OUTPUT}"
+          echo "apk_human=${APK_HUMAN}" >> "${GITHUB_OUTPUT}"
+          echo "apk_sha256=${APK_SHA256}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "## Debug APK Verification Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Artifact Name | \`Ml-training-now-Debug-APK\` |"
+            echo "| File Path | \`${APK_PATH}\` |"
+            echo "| Size | \`${APK_HUMAN}\` (\`${APK_BYTES}\` bytes) |"
+            echo "| SHA-256 | \`${APK_SHA256}\` |"
+            echo "| Retention | 30 days |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "Verified ${APK_PATH}: ${APK_HUMAN} (${APK_BYTES} bytes), SHA-256=${APK_SHA256}"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ml-training-now-Debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/test-results/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: ignore
