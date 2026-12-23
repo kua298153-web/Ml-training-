@@ -7,14 +7,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.BackendStatusResponse
 import com.example.data.DatasetManifest
 import com.example.data.DefaultNovartisRepository
-import com.example.data.HealthResponse
 import com.example.data.NovartisApi
 import com.example.data.NovartisRepository
 import com.example.data.ReportFormat
 import com.example.data.TrainingRunState
-import kotlinx.coroutines.Dispatchers
+import com.example.data.UploadHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 
 enum class AppDestination {
     TRAIN,
@@ -35,9 +36,23 @@ enum class AppDestination {
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
     data object Connecting : ConnectionState
-    data class Connected(val health: HealthResponse) : ConnectionState
+    data class Connected(val status: BackendStatusResponse) : ConnectionState
     data class Error(val message: String) : ConnectionState
 }
+
+data class UploadProgressState(
+    val filename: String,
+    val bytesSent: Long,
+    val totalBytes: Long
+) {
+    val fraction: Float
+        get() = if (totalBytes > 0L) (bytesSent.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class FeedbackBanner(
+    val message: String,
+    val isError: Boolean = false
+)
 
 data class TrainingUiState(
     val selectedTab: AppDestination = AppDestination.TRAIN,
@@ -51,17 +66,13 @@ data class TrainingUiState(
     val cvFolds: Int = 5,
     val isBusy: Boolean = false,
     val busyMessage: String? = null,
+    val uploadProgress: UploadProgressState? = null,
     val feedbackBanner: FeedbackBanner? = null,
     val urlError: String? = null,
     val tokenError: String? = null
 ) {
     val isConnected: Boolean get() = connectionState is ConnectionState.Connected
 }
-
-data class FeedbackBanner(
-    val message: String,
-    val isError: Boolean = false
-)
 
 class TrainingViewModel(
     app: Application,
@@ -71,15 +82,14 @@ class TrainingViewModel(
 
     private val _uiState = MutableStateFlow(
         repository.loadCredentials().let { creds ->
-            TrainingUiState(
-                serverUrl = creds.serverUrl,
-                apiToken = creds.apiToken
-            )
+            TrainingUiState(serverUrl = creds.serverUrl, apiToken = creds.apiToken)
         }
     )
     val uiState: StateFlow<TrainingUiState> = _uiState.asStateFlow()
 
     private var pollJob: Job? = null
+    private var uploadJob: Job? = null
+    private var activeUploadHandle: UploadHandle? = null
 
     fun selectTab(destination: AppDestination) {
         _uiState.update { it.copy(selectedTab = destination) }
@@ -156,32 +166,31 @@ class TrainingViewModel(
                     tokenError = null
                 )
             }
+            // Minimal liveness probe first
             val healthRes = repository.checkHealth(normalizedUrl)
             healthRes.fold(
-                onSuccess = { health ->
-                    // Verify token immediately against /datasets
-                    val dsRes = repository.listDatasets(normalizedUrl, trimmedToken)
-                    dsRes.fold(
-                        onSuccess = { dsList ->
-                            val runsRes = repository.listRuns(normalizedUrl, trimmedToken)
-                            val runList = runsRes.getOrDefault(emptyList())
-                            val currentActive = _uiState.value.activeRun
-                            val nextActive = currentActive?.let { cur ->
+                onSuccess = {
+                    // Fetch capabilities & verify Bearer token via authenticated /status
+                    val statusRes = repository.getBackendStatus(normalizedUrl, trimmedToken)
+                    statusRes.fold(
+                        onSuccess = { backendStatus ->
+                            val dsList = repository.listDatasets(normalizedUrl, trimmedToken).getOrDefault(emptyList())
+                            val runList = repository.listRuns(normalizedUrl, trimmedToken).getOrDefault(emptyList())
+                            val nextActive = _uiState.value.activeRun?.let { cur ->
                                 runList.find { it.runId == cur.runId }
                             } ?: runList.firstOrNull()
-                            val currentDs = _uiState.value.selectedDataset
-                            val nextDs = currentDs?.let { cur ->
+                            val nextDs = _uiState.value.selectedDataset?.let { cur ->
                                 dsList.find { it.datasetId == cur.datasetId }
                             } ?: dsList.firstOrNull()
 
                             _uiState.update {
                                 it.copy(
-                                    connectionState = ConnectionState.Connected(health),
+                                    connectionState = ConnectionState.Connected(backendStatus),
                                     datasets = dsList,
                                     selectedDataset = nextDs,
                                     runs = runList,
                                     activeRun = nextActive,
-                                    feedbackBanner = FeedbackBanner("Connected to Python ML backend.")
+                                    feedbackBanner = FeedbackBanner("Connected securely to Python ML backend.")
                                 )
                             }
                             if (nextActive != null && nextActive.isActive) {
@@ -213,11 +222,10 @@ class TrainingViewModel(
     }
 
     fun disconnect() {
+        cancelUpload()
         stopPolling()
         repository.clearCredentials()
-        _uiState.update {
-            TrainingUiState(selectedTab = it.selectedTab)
-        }
+        _uiState.update { TrainingUiState(selectedTab = it.selectedTab) }
     }
 
     fun refreshLists(silent: Boolean = false) {
@@ -269,68 +277,96 @@ class TrainingViewModel(
             }
             return
         }
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(isBusy = true, busyMessage = "Uploading and validating dataset…", feedbackBanner = null)
-            }
-            val readResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    val resolver = getApplication<Application>().contentResolver
-                    val filename = resolver.query(uri, null, null, null, null)?.use { c ->
-                        val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        if (c.moveToFirst() && idx >= 0) c.getString(idx) else null
-                    } ?: "dataset.csv"
-                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw IllegalStateException("Cannot read selected file.")
-                    filename to bytes
+        cancelUpload()
+        uploadJob = viewModelScope.launch {
+            val resolver = getApplication<Application>().contentResolver
+            val (filename, sizeBytes) = withContext(Dispatchers.IO) {
+                var name = "dataset.csv"
+                var size = -1L
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && !c.isNull(nameIdx)) name = c.getString(nameIdx)
+                        if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                    }
                 }
+                name to size
             }
-            readResult.fold(
-                onSuccess = { (filename, bytes) ->
-                    val res = repository.uploadDataset(state.serverUrl, state.apiToken, filename, bytes)
-                    res.fold(
-                        onSuccess = { manifest ->
-                            _uiState.update {
-                                it.copy(
-                                    selectedDataset = manifest,
-                                    datasets = listOf(manifest) + it.datasets.filterNot { d ->
-                                        d.datasetId == manifest.datasetId
-                                    },
-                                    isBusy = false,
-                                    busyMessage = null,
-                                    feedbackBanner = FeedbackBanner(
-                                        "Validated ${manifest.validation.validRows} patients (${manifest.datasetId})."
-                                    )
-                                )
-                            }
-                        },
-                        onFailure = { err ->
-                            _uiState.update {
-                                it.copy(
-                                    isBusy = false,
-                                    busyMessage = null,
-                                    feedbackBanner = FeedbackBanner(
-                                        err.message ?: "Dataset validation failed.",
-                                        isError = true
-                                    )
-                                )
-                            }
-                        }
-                    )
+
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    busyMessage = "Streaming $filename…",
+                    uploadProgress = UploadProgressState(filename, 0L, sizeBytes),
+                    feedbackBanner = null
+                )
+            }
+
+            val res = repository.uploadDatasetStream(
+                serverUrl = state.serverUrl,
+                token = state.apiToken,
+                contentResolver = resolver,
+                uri = uri,
+                filename = filename,
+                sizeBytes = sizeBytes,
+                onHandleReady = { handle -> activeUploadHandle = handle },
+                onProgress = { sent, total ->
+                    _uiState.update { cur ->
+                        cur.copy(uploadProgress = UploadProgressState(filename, sent, total))
+                    }
+                }
+            )
+            activeUploadHandle = null
+
+            res.fold(
+                onSuccess = { manifest ->
+                    _uiState.update {
+                        it.copy(
+                            selectedDataset = manifest,
+                            datasets = listOf(manifest) + it.datasets.filterNot { d ->
+                                d.datasetId == manifest.datasetId
+                            },
+                            isBusy = false,
+                            busyMessage = null,
+                            uploadProgress = null,
+                            feedbackBanner = FeedbackBanner(
+                                "Validated ${manifest.validation.nUniquePatients} patients / ${manifest.validation.validRows} rows (${manifest.datasetId})."
+                            )
+                        )
+                    }
                 },
                 onFailure = { err ->
                     _uiState.update {
                         it.copy(
                             isBusy = false,
                             busyMessage = null,
+                            uploadProgress = null,
                             feedbackBanner = FeedbackBanner(
-                                err.message ?: "Failed to read selected file.",
+                                err.message ?: "Dataset upload or validation failed.",
                                 isError = true
                             )
                         )
                     }
                 }
             )
+        }
+    }
+
+    fun cancelUpload() {
+        activeUploadHandle?.cancel()
+        activeUploadHandle = null
+        uploadJob?.cancel()
+        uploadJob = null
+        if (_uiState.value.uploadProgress != null) {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    busyMessage = null,
+                    uploadProgress = null,
+                    feedbackBanner = FeedbackBanner("Upload cancelled.")
+                )
+            }
         }
     }
 
@@ -356,7 +392,7 @@ class TrainingViewModel(
         }
         viewModelScope.launch {
             _uiState.update {
-                it.copy(isBusy = true, busyMessage = "Creating immutable training run…", feedbackBanner = null)
+                it.copy(isBusy = true, busyMessage = "Starting patient-grouped training run…", feedbackBanner = null)
             }
             val res = repository.createRun(state.serverUrl, state.apiToken, ds.datasetId, state.cvFolds)
             res.fold(
@@ -389,7 +425,7 @@ class TrainingViewModel(
         repository.pauseRun(url, token, id)
     }
 
-    fun resumeActiveRun() = runControl("Resuming from latest checkpoint…", startPoll = true) { url, token, id ->
+    fun resumeActiveRun() = runControl("Resuming from verified checkpoint…", startPoll = true) { url, token, id ->
         repository.resumeRun(url, token, id)
     }
 
@@ -419,11 +455,7 @@ class TrainingViewModel(
                             feedbackBanner = FeedbackBanner("Run status: ${updated.status}")
                         )
                     }
-                    if (startPoll || updated.isActive) {
-                        startPolling(updated.runId)
-                    } else {
-                        stopPolling()
-                    }
+                    if (startPoll || updated.isActive) startPolling(updated.runId) else stopPolling()
                 },
                 onFailure = { err ->
                     _uiState.update {
@@ -458,15 +490,13 @@ class TrainingViewModel(
         val runId = state.activeRun?.runId ?: return
         if (!state.isConnected) return
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(isBusy = true, busyMessage = "Downloading ${format.name} report…")
-            }
+            _uiState.update { it.copy(isBusy = true, busyMessage = "Downloading ${format.name} report…") }
             val res = withContext(Dispatchers.IO) {
                 val out = getApplication<Application>().contentResolver.openOutputStream(targetUri)
                     ?: return@withContext Result.failure<Long>(IllegalStateException("Cannot open destination file."))
                 repository.downloadReportTo(state.serverUrl, state.apiToken, runId, format, out)
             }
-            handleDownloadResult(res, "Training report (${format.name}) saved.")
+            handleDownloadResult(res, "Validation report (${format.name}) saved.")
         }
     }
 
@@ -480,19 +510,10 @@ class TrainingViewModel(
                 }
             }
             res.fold(
-                onSuccess = {
-                    _uiState.update {
-                        it.copy(feedbackBanner = FeedbackBanner("Saved $label."))
-                    }
-                },
+                onSuccess = { _uiState.update { it.copy(feedbackBanner = FeedbackBanner("Saved $label.")) } },
                 onFailure = { err ->
                     _uiState.update {
-                        it.copy(
-                            feedbackBanner = FeedbackBanner(
-                                err.message ?: "Failed to save $label.",
-                                isError = true
-                            )
-                        )
+                        it.copy(feedbackBanner = FeedbackBanner(err.message ?: "Failed to save $label.", isError = true))
                     }
                 }
             )
@@ -553,6 +574,7 @@ class TrainingViewModel(
     }
 
     override fun onCleared() {
+        cancelUpload()
         stopPolling()
         super.onCleared()
     }

@@ -155,12 +155,12 @@ fun ClinicalHeroBanner(
                     when (connectionState) {
                         is ConnectionState.Connected -> {
                             CapabilityPill(
-                                text = if (connectionState.health.hasXgboost) "XGBoost Ready" else "HistGB Fallback",
-                                active = connectionState.health.hasXgboost
+                                text = if (connectionState.status.hasXgboost) "XGBoost Ready" else "HistGB Fallback",
+                                active = connectionState.status.hasXgboost
                             )
                             CapabilityPill(
-                                text = if (connectionState.health.hasSksurv) "RSF Ready" else "CoxPH Ridge",
-                                active = connectionState.health.hasSksurv
+                                text = if (connectionState.status.hasSksurv) "RSF Ready" else "CoxPH Ridge",
+                                active = connectionState.status.hasSksurv
                             )
                         }
                         else -> {

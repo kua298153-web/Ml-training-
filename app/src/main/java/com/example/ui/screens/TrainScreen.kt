@@ -162,7 +162,7 @@ fun TrainScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${ds.validation.validRows} patients • ${ds.validation.nFeatures} features • ${(ds.validation.progressRate * 100).toInt()}% progressed • median ${ds.validation.progressdayMedian.toInt()}d",
+                                    text = "${if (ds.validation.nUniquePatients > 0) ds.validation.nUniquePatients else ds.validation.validRows} patients • ${ds.validation.validRows} rows • ${ds.validation.nFeatures} features • median ${ds.validation.progressdayMedian.toInt()}d",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

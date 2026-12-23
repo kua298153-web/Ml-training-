@@ -299,6 +299,7 @@ fun NovartisMLManagerApp(
                                         )
                                     )
                                 },
+                                onCancelUpload = viewModel::cancelUpload,
                                 onSelectDataset = { ds ->
                                     viewModel.selectDataset(ds)
                                     viewModel.showInfo("Selected ${ds.datasetId}.")

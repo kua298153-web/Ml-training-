@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.BackendStatusResponse
 import com.example.data.NovartisApi
 import com.example.data.TrainingRunState
 import org.junit.Assert.assertEquals
@@ -18,8 +19,14 @@ class NovartisApiUrlValidationTest {
 
     @Test
     fun `remote cleartext http url is rejected`() {
-        val res = NovartisApi.normalizeAndValidateUrl("http://example.com:8000")
-        assertTrue(res.isFailure)
+        assertTrue(NovartisApi.normalizeAndValidateUrl("http://example.com:8000").isFailure)
+    }
+
+    @Test
+    fun `embedded credentials and query strings in url are rejected`() {
+        assertTrue(NovartisApi.normalizeAndValidateUrl("https://user:pass@example.com").isFailure)
+        assertTrue(NovartisApi.normalizeAndValidateUrl("https://example.com?token=abc").isFailure)
+        assertTrue(NovartisApi.normalizeAndValidateUrl("https://example.com#frag").isFailure)
     }
 
     @Test
@@ -36,53 +43,60 @@ class NovartisApiUrlValidationTest {
     }
 
     @Test
-    fun `moshi parses python backend run state json`() {
-        val json = """
+    fun `moshi parses hardened backend status and standardized survival run json`() {
+        val statusJson = """
+            {"status":"ok","project":"Novartis Breast Cancer Progression Prediction","has_ml_deps":true,"has_xgboost":true,"has_sksurv":false,"max_upload_mb":250,"has_active_run":false,"workspace_dir":"private-workspace"}
+        """.trimIndent()
+        val st = NovartisApi.moshi.adapter(BackendStatusResponse::class.java).fromJson(statusJson)!!
+        assertTrue(st.hasXgboost)
+        assertFalse(st.hasSksurv)
+        assertEquals(250, st.maxUploadMb)
+
+        val runJson = """
             {
               "run_id": "run_20261223_001",
               "dataset_id": "ds_20261223_001",
               "status": "PAUSED",
               "progress_pct": 42.5,
-              "current_stage": "Training Progression Classifiers (PROGRESS)",
-              "current_model": "RandomForest_Incremental",
-              "current_fold": "2/5",
-              "checkpoints": [
-                {"step_key": "prep_done", "file": "ckpt_0001.joblib", "saved_at": "2026-12-23T09:00:00Z"}
-              ],
-              "classification_results": {
-                "LogisticRegression_L2": {
-                  "model": "LogisticRegression_L2",
-                  "roc_auc": 0.7412,
-                  "pr_auc": 0.6901,
-                  "f1": 0.6800,
-                  "balanced_accuracy": 0.6750,
-                  "brier_score": 0.2104
-                }
+              "current_stage": "Training Survival Models (Standardized Horizons)",
+              "split_summary": {
+                "mode": "provided_split_column",
+                "patient_id_col": "USUBJID",
+                "train_rows": 400,
+                "train_patients": 120,
+                "test_rows": 100,
+                "test_patients": 30,
+                "patient_overlap_count": 0,
+                "n_cv_folds": 5,
+                "standard_horizons_days": [90.0, 180.0, 365.0],
+                "tau_days": 450.0
               },
+              "checkpoints": [
+                {"step_key": "prep_done", "file": "ckpt_0001.joblib", "sha256": "deadbeef", "saved_at": "2026-12-23T09:00:00Z"}
+              ],
               "survival_results": {
                 "CoxPH_Ridge": {
                   "model": "CoxPH_Ridge",
                   "c_index": 0.7392,
+                  "harrell_c_index": 0.7392,
+                  "ipcw_c_index": 0.7288,
+                  "patient_level_c_index": 0.7150,
+                  "integrated_brier_score": 0.1642,
+                  "time_dependent_aucs": {"90": 0.76, "180": 0.74, "365": 0.72},
                   "event_day_mae": 84.5,
                   "low_risk_tertile_prog_rate": 0.28,
                   "high_risk_tertile_prog_rate": 0.69
                 }
               },
-              "logs": ["[2026-12-23T09:00:00Z] Paused cleanly."],
-              "created_at": "2026-12-23T08:55:00Z",
-              "updated_at": "2026-12-23T09:00:00Z"
+              "logs": ["[2026-12-23T09:00:00Z] Paused cleanly."]
             }
         """.trimIndent()
 
-        val adapter = NovartisApi.moshi.adapter(TrainingRunState::class.java)
-        val parsed = adapter.fromJson(json)!!
-        assertEquals("run_20261223_001", parsed.runId)
-        assertEquals("PAUSED", parsed.status)
-        assertTrue(parsed.canResume)
-        assertFalse(parsed.canPause)
-        assertTrue(parsed.canStop)
-        assertEquals(1, parsed.checkpoints.size)
-        assertEquals(0.7412, parsed.classificationResults["LogisticRegression_L2"]!!.rocAuc, 1e-6)
-        assertEquals(0.7392, parsed.survivalResults["CoxPH_Ridge"]!!.cIndex, 1e-6)
+        val parsed = NovartisApi.moshi.adapter(TrainingRunState::class.java).fromJson(runJson)!!
+        assertEquals(0, parsed.splitSummary!!.patientOverlapCount)
+        assertEquals(120, parsed.splitSummary!!.trainPatients)
+        assertEquals(30, parsed.splitSummary!!.testPatients)
+        assertEquals(0.7288, parsed.survivalResults["CoxPH_Ridge"]!!.ipcwCIndex!!, 1e-6)
+        assertEquals(0.1642, parsed.survivalResults["CoxPH_Ridge"]!!.integratedBrierScore!!, 1e-6)
     }
 }

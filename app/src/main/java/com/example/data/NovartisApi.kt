@@ -1,11 +1,13 @@
 package com.example.data
 
+import com.example.BuildConfig
 import com.squareup.moshi.Moshi
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
 import okhttp3.logging.HttpLoggingInterceptor
+import retrofit2.Call
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.Body
@@ -23,12 +25,17 @@ interface NovartisApi {
     @GET("health")
     suspend fun health(): HealthResponse
 
+    @GET("status")
+    suspend fun status(
+        @Header("Authorization") auth: String
+    ): BackendStatusResponse
+
     @Multipart
     @POST("datasets/upload")
-    suspend fun uploadDataset(
+    fun uploadDatasetCall(
         @Header("Authorization") auth: String,
         @Part file: MultipartBody.Part
-    ): DatasetManifest
+    ): Call<DatasetManifest>
 
     @GET("datasets")
     suspend fun listDatasets(
@@ -93,7 +100,6 @@ interface NovartisApi {
 
     companion object {
         val moshi: Moshi = Moshi.Builder().build()
-
         private val localHosts = setOf("localhost", "127.0.0.1", "10.0.2.2")
 
         fun normalizeAndValidateUrl(rawUrl: String): Result<String> {
@@ -103,6 +109,12 @@ interface NovartisApi {
             }
             val parsed = trimmed.toHttpUrlOrNull()
                 ?: return Result.failure(IllegalArgumentException("Enter a valid URL starting with https://"))
+            if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+                return Result.failure(IllegalArgumentException("Do not embed credentials inside the server URL."))
+            }
+            if (!parsed.query.isNullOrEmpty() || !parsed.fragment.isNullOrEmpty()) {
+                return Result.failure(IllegalArgumentException("Server URL must not include query strings or fragments."))
+            }
             if (parsed.scheme == "http" && parsed.host !in localHosts) {
                 return Result.failure(
                     IllegalArgumentException("Remote backend URL must use https:// (e.g., Cloudflare tunnel URL).")
@@ -113,19 +125,20 @@ interface NovartisApi {
 
         fun create(baseUrl: String): NovartisApi {
             val normalized = normalizeAndValidateUrl(baseUrl).getOrThrow()
-            val logging = HttpLoggingInterceptor().apply {
-                level = HttpLoggingInterceptor.Level.BASIC
-                redactHeader("Authorization")
-            }
-            val client = OkHttpClient.Builder()
+            val builder = OkHttpClient.Builder()
                 .connectTimeout(25, TimeUnit.SECONDS)
                 .readTimeout(120, TimeUnit.SECONDS)
-                .writeTimeout(120, TimeUnit.SECONDS)
-                .addInterceptor(logging)
-                .build()
+                .writeTimeout(180, TimeUnit.SECONDS)
+            if (BuildConfig.DEBUG) {
+                val logging = HttpLoggingInterceptor().apply {
+                    level = HttpLoggingInterceptor.Level.BASIC
+                    redactHeader("Authorization")
+                }
+                builder.addInterceptor(logging)
+            }
             return Retrofit.Builder()
                 .baseUrl(normalized)
-                .client(client)
+                .client(builder.build())
                 .addConverterFactory(MoshiConverterFactory.create(moshi))
                 .build()
                 .create(NovartisApi::class.java)

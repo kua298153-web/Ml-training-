@@ -204,17 +204,17 @@ fun BackendScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = "Online: ${conn.health.project}",
+                                        text = "Online: ${conn.status.project}",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = statusColors.completedFg
                                     )
                                 }
                                 Text(
-                                    text = "XGBoost: ${if (conn.health.hasXgboost) "Yes" else "Fallback HistGB"}  •  scikit-survival: ${if (conn.health.hasSksurv) "Yes" else "CoxPH Ridge"}",
+                                    text = "XGBoost: ${if (conn.status.hasXgboost) "Yes" else "Fallback HistGB"}  •  scikit-survival: ${if (conn.status.hasSksurv) "Yes" else "CoxPH Ridge"}  •  Max upload: ${conn.status.maxUploadMb} MB",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(
-                                    text = "Workspace: ${conn.health.workspaceDir}",
+                                    text = "Token encrypted in Android Keystore (excluded from backups).",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
