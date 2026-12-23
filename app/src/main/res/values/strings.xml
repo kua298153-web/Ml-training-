@@ -1,0 +1,40 @@
+<resources>
+    <string name="app_name">Novartis ML Manager</string>
+    <string name="top_bar_title">Novartis ML Training</string>
+    <string name="project_subtitle">Breast Cancer Progression Prediction</string>
+
+    <string name="nav_train">Train</string>
+    <string name="nav_dataset">Dataset</string>
+    <string name="nav_results">Results</string>
+    <string name="nav_backend">Backend</string>
+
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_upload_dataset">Upload CSV or ZIP</string>
+    <string name="action_start">Start</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_download_model">Model (.joblib)</string>
+    <string name="action_download_pdf">Report (PDF)</string>
+    <string name="action_download_json">Report (JSON)</string>
+    <string name="action_copy_code">Copy Code</string>
+    <string name="action_export_file">Save File</string>
+
+    <string name="backend_url_label">Backend Server URL</string>
+    <string name="backend_url_hint">https://your-tunnel.trycloudflare.com</string>
+    <string name="backend_token_label">API Bearer Token</string>
+    <string name="backend_token_hint">Paste token printed by Colab or Kaggle</string>
+
+    <string name="status_not_connected">Not connected to Python ML backend</string>
+    <string name="status_connecting">Connecting to compute backend…</string>
+    <string name="status_uploading">Uploading and validating dataset…</string>
+    <string name="error_invalid_url">Enter a valid https:// (or local http://) server URL.</string>
+    <string name="error_empty_token">Enter the API token from your Colab or Kaggle launcher.</string>
+    <string name="cd_clinical_banner">Abstract Kaplan-Meier survival curves background</string>
+    <string name="cd_empty_dataset">Illustration of CSV dataset transformed into survival charts</string>
+    <string name="cd_toggle_token_visibility">Toggle API token visibility</string>
+    <string name="cd_copy_logs">Copy training logs</string>
+    <string name="cd_refresh_runs">Refresh datasets and runs</string>
+</resources>

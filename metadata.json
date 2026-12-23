@@ -1,0 +1,6 @@
+{
+  "name": "Novartis ML Manager",
+  "description": "Dedicated training manager for the Novartis Breast Cancer Progression Prediction project (PROGRESS, PROGRESSDAY, and patient risk survival modeling) powered by a Python ML backend on Google Colab or Kaggle.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
